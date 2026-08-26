@@ -184,6 +184,37 @@ Gesture mode is controlled by `GESTURE_MODE` in `nao_client.py`.
 robot and should be treated cautiously the first time. See
 [CHANGELOG.md](CHANGELOG.md) sections 7–8 for the full incident writeup.
 
+## Project history: earlier prototypes
+
+This repo is the third and current iteration of this project. Earlier
+prototypes live as sibling folders in the wider `SocialRobotics`
+workspace (outside this git repo, not tracked here), kept for reference:
+
+- **`tests/`** — the very first connectivity checks against NAO via
+  `qi`, predating any RAG code: `py3NAOtest.py` just connects and says
+  a line out loud to confirm the `qi`/NAOqi connection works at all;
+  `wave.py` is a basic scripted arm-wave using raw `ALMotion.setAngles`
+  calls, with no safety checks (no push recovery, no temperature/foot
+  monitoring) -- superseded by the safety-hardened motion handling in
+  `body_client/nao_client.py`.
+- **`RAG_anthropic/`** and **`neuro_rag/`** — the original from-scratch
+  RAG pipeline (`rag_pipeline.py` + `nao_demo.py`), corresponding to
+  changelog section 2. No LangChain: manual paragraph chunking, a
+  scikit-learn `TfidfVectorizer` for retrieval, cosine similarity for
+  ranking, and a direct `anthropic.Anthropic()` client call for
+  generation. `neuro_rag/` is a later cleanup pass of `RAG_anthropic/`
+  (same code, knowledge-base `.txt` files moved into a `knowledge_base/`
+  subfolder). Both use a small, original, strengths-based knowledge base
+  (5 `.txt` files: neurodiversity overview, autism, ADHD,
+  dyslexia/dyspraxia, inclusive language) written to avoid copyright
+  issues and clinical/deficit framing -- the same framing goal carried
+  forward into this repo's PDF-based knowledge base. This TF-IDF
+  approach was replaced by the LangChain + ChromaDB real-embeddings
+  pipeline in `brain_server/` because TF-IDF is purely keyword-based
+  (it has no notion that "car" and "automobile" are related), which
+  matters more as the knowledge base grows past a handful of short
+  files.
+
 ## Known open items
 
 - Knowledge base is currently clinical/academic-only; direction agreed
