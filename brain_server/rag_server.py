@@ -28,7 +28,8 @@ def invoke_with_retry(chain, payload, max_attempts=3, base_delay=3):
             return chain.invoke(payload)
         except Exception as e:
             last_error = e
-            if "503" in str(e) or "UNAVAILABLE" in str(e):
+            err_str = str(e)
+            if any(marker in err_str for marker in ("503", "UNAVAILABLE", "500", "INTERNAL")):
                 print(f"Busy (attempt {attempt}/{max_attempts}), retrying...")
                 time.sleep(base_delay * attempt)
             else:
@@ -191,7 +192,7 @@ async def ask_nao(audio: UploadFile = File(...)):
         trim_history()
 
     except Exception as e:
-        print(f"❌ RAG Chain Execution Error: {e}")
+        print(f"RAG Chain Execution Error: {e}")
         answer = "Sorry, my brain is a bit overloaded right now. Could you ask that again?"
 
     return {"question": question, "answer": answer}
