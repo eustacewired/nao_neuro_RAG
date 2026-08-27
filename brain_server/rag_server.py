@@ -6,12 +6,11 @@ import whisper
 from dotenv import load_dotenv
 
 # Modern LangChain imports (Replacing deprecated syntax)
-# UPDATE THESE LINES TO THE CLASSIC NAMESPACE:
-from langchain_classic.chains import create_retrieval_chain
+from langchain_classic.chains import create_retrieval_chain, create_history_aware_retriever
 from langchain_classic.chains.combine_documents import create_stuff_documents_chain
 
-
-from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+from langchain_core.messages import HumanMessage, AIMessage
 from langchain_google_genai import GoogleGenerativeAIEmbeddings, ChatGoogleGenerativeAI
 from langchain_anthropic import ChatAnthropic
 from langchain_chroma import Chroma
@@ -30,7 +29,7 @@ def invoke_with_retry(chain, payload, max_attempts=3, base_delay=3):
         except Exception as e:
             last_error = e
             if "503" in str(e) or "UNAVAILABLE" in str(e):
-                print(f"Gemini busy (attempt {attempt}/{max_attempts}), retrying...")
+                print(f"Busy (attempt {attempt}/{max_attempts}), retrying...")
                 time.sleep(base_delay * attempt)
             else:
                 raise  # not a transient issue, don't retry
@@ -50,18 +49,55 @@ print("Connecting to your local Chroma Neurodiversity Vector Database...")
 embeddings = GoogleGenerativeAIEmbeddings(model="models/gemini-embedding-001")
 # Force Chroma to read the correct, legacy default collection name
 vector_db = Chroma(
-    persist_directory="brain_server/neuro_db", 
+    persist_directory="brain_server/neuro_db",
     embedding_function=embeddings,
     collection_name="langchain"
 )
 retriever = vector_db.as_retriever(search_kwargs={"k": 3})  # Fetch top 3 relevant chunks
 
-# FIX 2: Generation LLM -- using Claude here (Gemini embeddings above stay
-# unchanged, since the existing vector DB was built with them; only the
-# final answer-generation step is swapped).
+# FIX 2: Generation LLM -- Claude (Gemini embeddings above stay unchanged,
+# since the existing vector DB was built with them; only generation uses
+# Claude).
 llm = ChatAnthropic(model="claude-sonnet-4-6", temperature=0.3)
 
-# FIX 3: Define an explicit system prompt to guide the AI's behavior
+# --- CONVERSATION MEMORY ---
+# In-memory chat history, shared across the session (this is a single
+# robot having one conversation at a time, not a multi-user server, so a
+# simple global list is enough -- no per-user session tracking needed).
+# Capped so a long recording/demo session doesn't balloon token usage
+# forever; keeps the last MAX_HISTORY_TURNS exchanges.
+chat_history = []
+MAX_HISTORY_TURNS = 5
+
+def trim_history():
+    """Keeps only the most recent MAX_HISTORY_TURNS exchanges (each
+    exchange = 1 human message + 1 AI message = 2 list entries)."""
+    max_messages = MAX_HISTORY_TURNS * 2
+    if len(chat_history) > max_messages:
+        del chat_history[: len(chat_history) - max_messages]
+
+
+# Step 1 of history-aware RAG: reformulate a follow-up question (e.g.
+# "what can a manager do about that?") into a standalone question that
+# makes sense WITHOUT the prior conversation, using the chat history --
+# this reformulated question is what actually gets used for retrieval.
+contextualize_prompt = ChatPromptTemplate.from_messages([
+    ("system",
+     "Given a chat history and the latest user question, which might "
+     "reference earlier context (e.g. using words like 'that' or 'it'), "
+     "rewrite it as a standalone question that can be understood without "
+     "the chat history. Do NOT answer the question, just reformulate it "
+     "if needed, otherwise return it unchanged."),
+    MessagesPlaceholder("chat_history"),
+    ("human", "{input}"),
+])
+history_aware_retriever = create_history_aware_retriever(
+    llm, retriever, contextualize_prompt
+)
+
+# FIX 3: System prompt -- now also aware of chat history for generation,
+# not just retrieval, so NAO's actual answer can reference earlier turns
+# naturally (e.g. "as I mentioned...").
 system_prompt = (
     "You are NAO, a friendly robot talking OUT LOUD to curious people about "
     "neurodiversity (autism, ADHD, dyslexia, and related topics). This is a "
@@ -73,20 +109,34 @@ system_prompt = (
     "actually say it out loud.\n"
     "- Base answers on the context below; if it's missing something, briefly "
     "say so rather than improvising heavily.\n"
+    "- When explaining a concept, it often helps to briefly ground it in a "
+    "short, relatable everyday scenario (a student in class, someone at "
+    "work, a family gathering) before or while explaining it -- but don't "
+    "force this onto every answer if it doesn't fit naturally.\n"
+    "- ONLY when your answer describes a real challenge, barrier, or "
+    "difficulty someone faces, pair it with at least one concrete, "
+    "practical thing that helps -- a remedy, not just the problem. Do NOT "
+    "add a 'solution' to answers that are simply explaining what "
+    "something is (e.g. definitions, lists of conditions) -- that would "
+    "feel forced. Only challenges get paired with solutions.\n"
+    "- If the person's question refers back to something earlier in the "
+    "conversation (e.g. 'what can be done about that'), use the chat "
+    "history to understand what they mean.\n"
     "- ALWAYS end your answer with one short, natural follow-up question "
-    "inviting the person to keep the conversation going (e.g. asking if "
-    "they'd like to know more about something specific, or how it relates "
-    "to them or someone they know).\n\n"
+    "inviting the person to keep the conversation going. This applies to "
+    "every answer, regardless of whether a solution was also included.\n\n"
     "Context:\n{context}"
 )
 prompt = ChatPromptTemplate.from_messages([
     ("system", system_prompt),
+    MessagesPlaceholder("chat_history"),
     ("human", "{input}"),
 ])
 
-# FIX 4: Build a modern RAG chain using the current LangChain standard
+# FIX 4: Build the RAG chain using the history-aware retriever instead of
+# the plain retriever, so both retrieval AND generation are context-aware.
 question_answer_chain = create_stuff_documents_chain(llm, prompt)
-rag_chain = create_retrieval_chain(retriever, question_answer_chain)
+rag_chain = create_retrieval_chain(history_aware_retriever, question_answer_chain)
 
 INTRO_TEXT = (
     "Hi there! I'm NAO, and I love talking about how different brains work. "
@@ -100,7 +150,9 @@ async def get_intro():
     Returns a fixed, canned introduction -- no RAG/LLM call needed,
     so it's instant and doesn't depend on the vector DB or API key
     being warmed up yet. Call this once at the start of a session.
+    Also resets chat history, so a new session starts fresh.
     """
+    chat_history.clear()
     return {"answer": INTRO_TEXT}
 
 @app.post("/ask")
@@ -109,33 +161,39 @@ async def ask_nao(audio: UploadFile = File(...)):
     temp_filename = "temp.wav"
     with open(temp_filename, "wb") as f:
         f.write(await audio.read())
-    
+
     print("Transcribing audio question from NAO...")
     # 2. Convert Speech to Text
     result = stt_model.transcribe(temp_filename)
     question = result.get("text", "").strip()
-    
+
     # Clean up the temporary file immediately
     if os.path.exists(temp_filename):
         os.remove(temp_filename)
-        
+
     if not question:
         return {"question": "", "answer": "I couldn't hear or understand the audio."}
-        
+
     print(f"NAO Asked: '{question}' -> Querying RAG Database...")
-    
+
     try:
-        # 3. Query the Modern RAG Pipeline using clean key fallbacks
-        # create_retrieval_chain expects 'input' key for user queries
-        response = invoke_with_retry(rag_chain, {"input": question})
-        
-        # Safely extract the answer depending on library version formats
+        # 3. Query the history-aware RAG pipeline, passing the running
+        # chat history so follow-ups like "what about that?" resolve
+        # correctly.
+        response = invoke_with_retry(
+            rag_chain, {"input": question, "chat_history": chat_history}
+        )
         answer = response.get("answer", response.get("result", "No answer field returned."))
-        
+
+        # 4. Record this exchange in history for the NEXT question.
+        chat_history.append(HumanMessage(content=question))
+        chat_history.append(AIMessage(content=answer))
+        trim_history()
+
     except Exception as e:
         print(f"❌ RAG Chain Execution Error: {e}")
         answer = "Sorry, my brain is a bit overloaded right now. Could you ask that again?"
-        
+
     return {"question": question, "answer": answer}
 
 if __name__ == "__main__":
