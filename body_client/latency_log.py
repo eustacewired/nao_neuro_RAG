@@ -71,9 +71,11 @@ def _span(a, b):
     return ""
 
 
-def write_row(question_index, result, path="live"):
+def write_row(question_index, result, path="live", run_id=None):
     """Append one CSV row for this exchange. `result` is the server's JSON
-    (or None if the request failed before a usable response came back)."""
+    (or None if the request failed before a usable response came back).
+    `run_id` defaults to this process's RUN_ID; the benchmark runners pass
+    one per pass through the prompt list."""
     if not ENABLED:
         return
     result = result or {}
@@ -89,7 +91,7 @@ def write_row(question_index, result, path="live"):
     error = result.get("error") or _notes.get("error") or ""
 
     row = {
-        "run_id": RUN_ID,
+        "run_id": run_id or RUN_ID,
         "path": path,
         "question_index": question_index,
         "timestamp_utc": _notes.get("timestamp_utc", ""),
