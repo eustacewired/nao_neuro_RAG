@@ -52,7 +52,15 @@ stt_model = whisper.load_model("base")
 
 print("Connecting to your local Chroma Neurodiversity Vector Database...")
 # FIX 1: Match your ingestion engine! Use Gemini Embeddings, not OpenAI
-embeddings = GoogleGenerativeAIEmbeddings(model="models/gemini-embedding-001")
+class PlainStrEmbeddings(GoogleGenerativeAIEmbeddings):
+    """langchain-core 1.6 hands the history-condensed question over as a
+    TextAccessor (a str subclass); the Google embedding API answers that with
+    500 INTERNAL every time. Converting to a plain str fixes it."""
+    def embed_query(self, text, **kwargs):
+        return super().embed_query(str(text), **kwargs)
+
+
+embeddings = PlainStrEmbeddings(model="models/gemini-embedding-001")
 # Force Chroma to read the correct, legacy default collection name
 vector_db = Chroma(
     persist_directory="brain_server/neuro_db",
