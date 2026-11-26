@@ -13,7 +13,20 @@ import time
 import queue
 import numpy as np
 import requests
-import qi
+import latency_log
+
+try:
+    import qi
+except ImportError as _qi_import_error:
+    # qi not installed: substitute a stand-in whose Session() raises
+    # RuntimeError -- the exact error main() already catches to switch into
+    # TEXT-ONLY mode. main() itself is left untouched.
+    _qi_reason = f"qi not installed: {_qi_import_error}"
+
+    class qi:
+        @staticmethod
+        def Session():
+            raise RuntimeError(_qi_reason)
 
 # ---- CONFIG: edit these for your setup ----
 NAO_IP = "10.5.17.237"
@@ -157,12 +170,15 @@ def record_until_silence(output_filename):
 
     with sd.InputStream(samplerate=fs, channels=1, dtype="int16",
                          blocksize=block_size, callback=callback):
+        latency_log.mark("rec_start")
+        latency_log.note("stop_reason", "max_listen")  # overwritten below if we break early
         while total_chunks < max_chunks:
             # Check for Enter key press (non-blocking -- doesn't pause the loop)
             if msvcrt.kbhit():
                 key = msvcrt.getch()
                 if key in (b"\r", b"\n") and speech_started:
                     print("(stopped early -- Enter pressed)")
+                    latency_log.note("stop_reason", "enter")
                     break
 
             chunk = q.get()
@@ -172,13 +188,18 @@ def record_until_silence(output_filename):
             volume = np.abs(chunk).mean()
 
             if volume > SILENCE_THRESHOLD:
+                if not speech_started:
+                    latency_log.mark("speech_first")
+                latency_log.mark("last_loud")  # overwritten by every loud chunk
                 speech_started = True
                 silence_counter = 0
             elif speech_started:
                 silence_counter += 1
 
             if speech_started and silence_counter >= silence_chunks_needed:
+                latency_log.note("stop_reason", "silence")
                 break
+        latency_log.mark("rec_stop")
 
     print("Got it, thinking...")
 
@@ -188,6 +209,7 @@ def record_until_silence(output_filename):
         wf.setsampwidth(2)
         wf.setframerate(fs)
         wf.writeframes(audio_data.tobytes())
+    latency_log.mark("wav_written")
 
 
 def get_intro():
@@ -205,13 +227,18 @@ def ask_brain(filename):
     try:
         with open(filename, "rb") as f:
             files = {"audio": (filename, f, "audio/wav")}
+            latency_log.mark("req_sent")
             response = requests.post(f"{SERVER_URL}/ask", files=files)
+            latency_log.mark("resp_received")
+        latency_log.note("http_status", response.status_code)
         if response.status_code == 200:
             return response.json()
         print(f"Server returned status {response.status_code}")
+        latency_log.note("error", f"HTTP {response.status_code}: {response.text[:200]}")
         return None
     except Exception as e:
         print(f"Network error talking to brain server: {e}")
+        latency_log.note("error", f"{type(e).__name__}: {e}")
         return None
 
 
@@ -300,9 +327,16 @@ def main():
     intro = get_intro()
     speak(intro)
 
+    question_index = 0  # resets per process; get_intro() above reset server history
     while True:
+        question_index += 1
+        latency_log.start_exchange()
         record_until_silence(AUDIO_FILE)
         result = ask_brain(AUDIO_FILE)
+        latency_log.write_row(question_index, result)
+
+        if result and result.get("ok") is False:
+            print(f"GENERATION FAILED: {result.get('error')}")
 
         if os.path.exists(AUDIO_FILE):
             os.remove(AUDIO_FILE)

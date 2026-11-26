@@ -16,14 +16,19 @@ from langchain_anthropic import ChatAnthropic
 from langchain_chroma import Chroma
 
 
-def invoke_with_retry(chain, payload, max_attempts=3, base_delay=3):
+def invoke_with_retry(chain, payload, max_attempts=3, base_delay=3, stats=None):
     """
     Gemini's free tier occasionally returns a transient 503 'high demand'
     error. This retries with a short increasing delay before giving up,
     so a single busy moment doesn't kill the whole conversation.
+
+    If a `stats` dict is passed, stats["attempts"] is set to the number of
+    attempts made (1 = no retry), so retry sleeps show up in the latency data.
     """
     last_error = None
     for attempt in range(1, max_attempts + 1):
+        if stats is not None:
+            stats["attempts"] = attempt
         try:
             return chain.invoke(payload)
         except Exception as e:
@@ -158,6 +163,17 @@ async def get_intro():
 
 @app.post("/ask")
 async def ask_nao(audio: UploadFile = File(...)):
+    # --- LATENCY: durations are measured here, in this process, because
+    # perf_counter() values from two different processes can't be subtracted.
+    t_start = time.perf_counter()
+    timing = {
+        # Exchanges already in history BEFORE this question. 0 means the
+        # chain skips its history-condensing LLM call, so 0-rows are not
+        # comparable with >0-rows.
+        "history_turns": len(chat_history) // 2,
+        "attempts": 0,  # stays 0 if we never reach the RAG chain
+    }
+
     # 1. Save incoming audio temporarily
     temp_filename = "temp.wav"
     with open(temp_filename, "wb") as f:
@@ -165,7 +181,9 @@ async def ask_nao(audio: UploadFile = File(...)):
 
     print("Transcribing audio question from NAO...")
     # 2. Convert Speech to Text
+    t0 = time.perf_counter()
     result = stt_model.transcribe(temp_filename)
+    timing["transcribe_ms"] = round((time.perf_counter() - t0) * 1000, 1)
     question = result.get("text", "").strip()
 
     # Clean up the temporary file immediately
@@ -173,17 +191,24 @@ async def ask_nao(audio: UploadFile = File(...)):
         os.remove(temp_filename)
 
     if not question:
-        return {"question": "", "answer": "I couldn't hear or understand the audio."}
+        timing["server_total_ms"] = round((time.perf_counter() - t_start) * 1000, 1)
+        return {"question": "", "answer": "I couldn't hear or understand the audio.",
+                "ok": False, "error": "empty_transcription", "timing": timing}
 
     print(f"NAO Asked: '{question}' -> Querying RAG Database...")
 
+    ok, error = True, None
+    t0 = time.perf_counter()
     try:
         # 3. Query the history-aware RAG pipeline, passing the running
         # chat history so follow-ups like "what about that?" resolve
         # correctly.
         response = invoke_with_retry(
-            rag_chain, {"input": question, "chat_history": chat_history}
+            rag_chain, {"input": question, "chat_history": chat_history},
+            stats=timing,
         )
+        # Retrieval and generation run inside this ONE call; not split yet.
+        timing["retrieval_plus_generation_ms"] = round((time.perf_counter() - t0) * 1000, 1)
         answer = response.get("answer", response.get("result", "No answer field returned."))
 
         # 4. Record this exchange in history for the NEXT question.
@@ -192,10 +217,16 @@ async def ask_nao(audio: UploadFile = File(...)):
         trim_history()
 
     except Exception as e:
+        timing["retrieval_plus_generation_ms"] = round((time.perf_counter() - t0) * 1000, 1)
         print(f"RAG Chain Execution Error: {e}")
         answer = "Sorry, my brain is a bit overloaded right now. Could you ask that again?"
+        # Still HTTP 200 so NAO keeps speaking the fallback line, but the
+        # failure is now explicit in the JSON instead of hidden.
+        ok, error = False, f"{type(e).__name__}: {e}"
 
-    return {"question": question, "answer": answer}
+    timing["server_total_ms"] = round((time.perf_counter() - t_start) * 1000, 1)
+    return {"question": question, "answer": answer,
+            "ok": ok, "error": error, "timing": timing}
 
 if __name__ == "__main__":
     import uvicorn
