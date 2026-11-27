@@ -9,7 +9,13 @@
 # endpoint_wait_ms won't include the SILENCE_DURATION wait (stop_reason
 # column will say "enter" for those rows).
 #
-#   vashuo\Scripts\python.exe body_client\benchmark\run_live_benchmark.py --runs 5
+#   vashuo\Scripts\python.exe body_client\benchmark\run_live_benchmark.py --runs 5 --device 1
+#
+# Pass --device (index from `python -m sounddevice`; a name substring fails
+# if it matches several host APIs, e.g. MME and WDM-KS). Indexes differ
+# between machines, and the OS default
+# can silently be a virtual mic that records near-silence (rows would then 
+# show stop_reason=max_listen).
 
 import argparse
 import os
@@ -36,8 +42,21 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--csv", default="latency_live.csv")
+    parser.add_argument("--device", default=None,
+                        help='input device: index (e.g. 1) or part of its name (e.g. "Conexant"). '
+                             'Default: the OS default input, which may be a virtual device '
+                             'such as "Steam Streaming Mic". List devices: python -m sounddevice')
     args = parser.parse_args()
     latency_log.CSV_PATH = args.csv
+
+    # record_until_silence() opens sd.InputStream without a device argument,
+    # so it uses sounddevice's default -- set that default here instead of
+    # editing the client.
+    import sounddevice as sd
+    if args.device is not None:
+        device = int(args.device) if args.device.isdigit() else args.device
+        sd.default.device = (device, sd.default.device[1])
+    print(f"Input device: {sd.query_devices(kind='input')['name']}")
 
     prompts = [line.strip() for line in (HERE / "prompts.txt").read_text().splitlines() if line.strip()]
 
