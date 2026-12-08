@@ -34,7 +34,12 @@ COLUMNS = [
     # server (measured inside rag_server.py)
     "server_total_ms",
     "transcribe_ms",
-    "retrieval_plus_generation_ms",  # one call; NOT yet split into two stages
+    "condense_ms",                   # 0 when history_turns == 0 (step skipped)
+    "retrieve_ms",
+    "generate_ms",
+    "retrieval_plus_generation_ms",  # condense + retrieve + generate; kept for comparability with pre-split data
+    "condensed_chars",               # 0 when condense was skipped
+    "condensed_question",            # condensed question text, truncated; "" when skipped
     # derived
     "transport_overhead_ms",         # round_trip - server_total
     "last_speech_to_answer_ms",      # last loud chunk -> response received
@@ -108,7 +113,12 @@ def write_row(question_index, result, path="live", run_id=None):
         "round_trip_ms": round_trip,
         "server_total_ms": server_total,
         "transcribe_ms": timing.get("transcribe_ms", ""),
+        "condense_ms": timing.get("condense_ms", ""),
+        "retrieve_ms": timing.get("retrieve_ms", ""),
+        "generate_ms": timing.get("generate_ms", ""),
         "retrieval_plus_generation_ms": timing.get("retrieval_plus_generation_ms", ""),
+        "condensed_chars": timing.get("condensed_chars", ""),
+        "condensed_question": timing.get("condensed_question", ""),
         "transport_overhead_ms": overhead,
         "last_speech_to_answer_ms": _span("last_loud", "resp_received"),
     }

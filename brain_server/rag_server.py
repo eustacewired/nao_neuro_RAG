@@ -6,11 +6,11 @@ import whisper
 from dotenv import load_dotenv
 
 # Modern LangChain imports (Replacing deprecated syntax)
-from langchain_classic.chains import create_retrieval_chain, create_history_aware_retriever
 from langchain_classic.chains.combine_documents import create_stuff_documents_chain
 
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_core.messages import HumanMessage, AIMessage
+from langchain_core.output_parsers import StrOutputParser
 from langchain_google_genai import GoogleGenerativeAIEmbeddings, ChatGoogleGenerativeAI
 from langchain_anthropic import ChatAnthropic
 from langchain_chroma import Chroma
@@ -105,9 +105,13 @@ contextualize_prompt = ChatPromptTemplate.from_messages([
     MessagesPlaceholder("chat_history"),
     ("human", "{input}"),
 ])
-history_aware_retriever = create_history_aware_retriever(
-    llm, retriever, contextualize_prompt
-)
+# Built from the same three pieces create_history_aware_retriever would
+# have used internally (contextualize_prompt | llm | StrOutputParser()),
+# but written out explicitly so condense/retrieve/generate can each be
+# timed on their own -- see ask_nao(). Behaviour is unchanged: this is
+# only invoked when chat_history is non-empty, exactly like the prebuilt
+# version's internal branch.
+condense_chain = contextualize_prompt | llm | StrOutputParser()
 
 # FIX 3: System prompt -- now also aware of chat history for generation,
 # not just retrieval, so NAO's actual answer can reference earlier turns
@@ -147,10 +151,10 @@ prompt = ChatPromptTemplate.from_messages([
     ("human", "{input}"),
 ])
 
-# FIX 4: Build the RAG chain using the history-aware retriever instead of
-# the plain retriever, so both retrieval AND generation are context-aware.
+# FIX 4: question_answer_chain takes {input, chat_history, context} and
+# returns the answer string directly (default output_parser=StrOutputParser).
+# Called explicitly as the GENERATE step in ask_nao(), after condense/retrieve.
 question_answer_chain = create_stuff_documents_chain(llm, prompt)
-rag_chain = create_retrieval_chain(history_aware_retriever, question_answer_chain)
 
 INTRO_TEXT = (
     "Hi there! I'm NAO, and I love talking about how different brains work. "
@@ -206,18 +210,45 @@ async def ask_nao(audio: UploadFile = File(...)):
     print(f"NAO Asked: '{question}' -> Querying RAG Database...")
 
     ok, error = True, None
-    t0 = time.perf_counter()
     try:
-        # 3. Query the history-aware RAG pipeline, passing the running
-        # chat history so follow-ups like "what about that?" resolve
-        # correctly.
-        response = invoke_with_retry(
-            rag_chain, {"input": question, "chat_history": chat_history},
+        # 3a. CONDENSE -- only when there's prior history to fold in; with
+        # no history, the raw question goes straight to the retriever, same
+        # as create_history_aware_retriever's own branch did.
+        t0 = time.perf_counter()
+        if chat_history:
+            # stats=timing so a failing call's attempt count lands in the
+            # response even when invoke_with_retry ultimately raises --
+            # it's updated before each attempt, not just on success.
+            condensed_question = str(invoke_with_retry(
+                condense_chain, {"input": question, "chat_history": chat_history},
+                stats=timing,
+            ))
+        else:
+            condensed_question = question
+        timing["condense_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+        timing["condensed_chars"] = len(condensed_question) if chat_history else 0
+        timing["condensed_question"] = (
+            condensed_question[:300].replace("\n", " ") if chat_history else ""
+        )
+
+        # 3b. RETRIEVE -- whichever question came out of the condense step.
+        t0 = time.perf_counter()
+        docs = retriever.invoke(condensed_question)
+        timing["retrieve_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+
+        # 3c. GENERATE
+        t0 = time.perf_counter()
+        answer = invoke_with_retry(
+            question_answer_chain,
+            {"input": question, "chat_history": chat_history, "context": docs},
             stats=timing,
         )
-        # Retrieval and generation run inside this ONE call; not split yet.
-        timing["retrieval_plus_generation_ms"] = round((time.perf_counter() - t0) * 1000, 1)
-        answer = response.get("answer", response.get("result", "No answer field returned."))
+        timing["generate_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+        # "attempts" now holds whichever of condense/generate ran last;
+        # same single-number semantics as before the split.
+        timing["retrieval_plus_generation_ms"] = round(
+            timing["condense_ms"] + timing["retrieve_ms"] + timing["generate_ms"], 1
+        )
 
         # 4. Record this exchange in history for the NEXT question.
         chat_history.append(HumanMessage(content=question))
@@ -225,7 +256,11 @@ async def ask_nao(audio: UploadFile = File(...)):
         trim_history()
 
     except Exception as e:
-        timing["retrieval_plus_generation_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+        # Reconstruct from whatever stages completed before the failure, so
+        # the field stays comparable with pre-split data either way.
+        timing["retrieval_plus_generation_ms"] = round(
+            sum(timing.get(k, 0) for k in ("condense_ms", "retrieve_ms", "generate_ms")), 1
+        )
         print(f"RAG Chain Execution Error: {e}")
         answer = "Sorry, my brain is a bit overloaded right now. Could you ask that again?"
         # Still HTTP 200 so NAO keeps speaking the fallback line, but the
