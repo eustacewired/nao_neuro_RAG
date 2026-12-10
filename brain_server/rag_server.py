@@ -16,6 +16,17 @@ from langchain_anthropic import ChatAnthropic
 from langchain_chroma import Chroma
 
 
+# --- Phase 3b: condense-step fix -----------------------------------------
+# Phase 3 (see body_client/benchmark/FINDINGS.md) measured that the
+# condensing LLM call was writing a full markdown ANSWER instead of a short
+# rewritten question on 120/120 follow-ups (median 1208 chars; a correct
+# rewrite is ~50). Three independent changes, each switchable on its own so
+# their individual contribution can be measured separately.
+CONDENSE_PROMPT_V2 = True   # restructured, few-shot contextualize_prompt
+CONDENSE_MAX_TOKENS = True  # separate, capped (max_tokens, temp=0) condense LLM
+CONDENSE_GUARD = True       # discard answer-shaped output, fall back to raw question
+
+
 def invoke_with_retry(chain, payload, max_attempts=3, base_delay=3, stats=None):
     """
     Gemini's free tier occasionally returns a transient 503 'high demand'
@@ -95,7 +106,27 @@ def trim_history():
 # "what can a manager do about that?") into a standalone question that
 # makes sense WITHOUT the prior conversation, using the chat history --
 # this reformulated question is what actually gets used for retrieval.
-contextualize_prompt = ChatPromptTemplate.from_messages([
+#
+# --- ORIGINAL (pre-fix, phase 3 baseline) -- kept for audit, not used when
+# CONDENSE_PROMPT_V2 is True. This is the prompt that produced a full
+# markdown answer instead of a short question on 120/120 follow-ups: it
+# gives the "don't answer, just reformulate" rule BEFORE the history and
+# question, with no length limit and no examples.
+# contextualize_prompt = ChatPromptTemplate.from_messages([
+#     ("system",
+#      "Given a chat history and the latest user question, which might "
+#      "reference earlier context (e.g. using words like 'that' or 'it'), "
+#      "rewrite it as a standalone question that can be understood without "
+#      "the chat history. Do NOT answer the question, just reformulate it "
+#      "if needed, otherwise return it unchanged."),
+#     MessagesPlaceholder("chat_history"),
+#     ("human", "{input}"),
+# ])
+#
+# Live copy of the exact same original prompt (identical text to the
+# commented block above), so CONDENSE_PROMPT_V2 = False actually works as a
+# switch instead of just leaving the old code inert.
+contextualize_prompt_v1 = ChatPromptTemplate.from_messages([
     ("system",
      "Given a chat history and the latest user question, which might "
      "reference earlier context (e.g. using words like 'that' or 'it'), "
@@ -105,13 +136,92 @@ contextualize_prompt = ChatPromptTemplate.from_messages([
     MessagesPlaceholder("chat_history"),
     ("human", "{input}"),
 ])
+
+# --- V2 (phase 3b fix) -- the "respond with ONLY the question" rule is
+# repeated and placed AFTER the history and the question itself (recency:
+# models attend more reliably to instructions near the end of the prompt
+# than to ones stated up front in a system message), with three worked
+# examples in the exact shape the real call uses (a prior Q/A turn, then a
+# human turn ending in the rule, then the correct short-question reply):
+# two context-dependent rewrites ("that" / "in adults") and one case where
+# the latest message already stands alone and must be returned unchanged.
+_CONDENSE_RULE = (
+    "---\n"
+    "Respond with ONLY the rewritten standalone question above, and "
+    "nothing else: no explanation, no preamble, no markdown formatting, "
+    "and do NOT answer it. If the message above already stands alone "
+    "without needing the conversation history, repeat it unchanged."
+)
+contextualize_prompt_v2 = ChatPromptTemplate.from_messages([
+    ("system",
+     "You rewrite a user's latest message into a short, standalone "
+     "question that makes sense without the conversation history."),
+
+    # Example 1: context-dependent follow-up ("that").
+    ("human", "What is dyslexia?"),
+    ("ai", "Dyslexia is a learning difference that makes it harder to "
+           "connect letters to sounds and decode words on a page."),
+    ("human", f"How can a teacher help a student with that in class?\n\n{_CONDENSE_RULE}"),
+    ("ai", "How can a teacher help a student with dyslexia in class?"),
+
+    # Example 2: context-dependent follow-up ("in adults").
+    ("human", "What is ADHD?"),
+    ("ai", "ADHD is a neurodevelopmental condition involving differences "
+           "in attention, impulse control, and activity regulation."),
+    ("human", f"What about in adults?\n\n{_CONDENSE_RULE}"),
+    ("ai", "What does ADHD look like in adults?"),
+
+    # Example 3: already standalone -- correct output is unchanged.
+    ("human", "What is autism?"),
+    ("ai", "Autism is a neurodevelopmental condition that affects how "
+           "someone communicates, interacts, and processes sensory "
+           "information."),
+    ("human", f"What are some common strengths people with ADHD have?\n\n{_CONDENSE_RULE}"),
+    ("ai", "What are some common strengths people with ADHD have?"),
+
+    MessagesPlaceholder("chat_history"),
+    ("human", "{input}\n\n" + _CONDENSE_RULE),
+])
+
+# CHANGE 2: a separate, capped LLM used only for condensing. temperature=0
+# because this is a deterministic rewriting task, not creative generation.
+# NOTE: the cap alone is NOT a fix -- a truncated essay cut off at 100
+# tokens is a FAST but still-wrong retrieval query (e.g. "Here are some
+# strengths that are commonly associated with ADHD:  **Creativity**..." cut
+# off mid-list). It's a backstop against CHANGE 1 not working, not a
+# replacement for getting the model to write a short question in the
+# first place.
+condense_llm = (
+    ChatAnthropic(model="claude-sonnet-4-6", temperature=0, max_tokens=100)
+    if CONDENSE_MAX_TOKENS else llm
+)
+
 # Built from the same three pieces create_history_aware_retriever would
 # have used internally (contextualize_prompt | llm | StrOutputParser()),
 # but written out explicitly so condense/retrieve/generate can each be
 # timed on their own -- see ask_nao(). Behaviour is unchanged: this is
 # only invoked when chat_history is non-empty, exactly like the prebuilt
 # version's internal branch.
-condense_chain = contextualize_prompt | llm | StrOutputParser()
+condense_chain = (
+    (contextualize_prompt_v2 if CONDENSE_PROMPT_V2 else contextualize_prompt_v1)
+    | condense_llm
+    | StrOutputParser()
+)
+
+
+def _looks_like_answer(text):
+    """CHANGE 3 guard: a correct rewrite is one short question, not an
+    answer. Flags output that looks like the model answered instead of
+    just rewriting -- too long, a newline, or markdown bullet/bold markers."""
+    if len(text) > 200:
+        return True
+    if "\n" in text:
+        return True
+    if "**" in text:
+        return True
+    if any(line.strip().startswith("-") for line in text.split("\n")):
+        return True
+    return False
 
 # FIX 3: System prompt -- now also aware of chat history for generation,
 # not just retrieval, so NAO's actual answer can reference earlier turns
@@ -219,17 +329,30 @@ async def ask_nao(audio: UploadFile = File(...)):
             # stats=timing so a failing call's attempt count lands in the
             # response even when invoke_with_retry ultimately raises --
             # it's updated before each attempt, not just on success.
-            condensed_question = str(invoke_with_retry(
+            raw_condensed = str(invoke_with_retry(
                 condense_chain, {"input": question, "chat_history": chat_history},
                 stats=timing,
             ))
+            # condensed_chars/condensed_question always log the model's RAW
+            # output, even when CHANGE 3 below discards it -- otherwise we
+            # can't tell whether CHANGE 1 (the prompt) actually fixed the
+            # model's behaviour, or the guard is just papering over it.
+            timing["condensed_chars"] = len(raw_condensed)
+            timing["condensed_question"] = raw_condensed[:300].replace("\n", " ")
+
+            # CHANGE 3: guard against answer-shaped output.
+            if CONDENSE_GUARD and _looks_like_answer(raw_condensed):
+                timing["condense_fallback"] = True
+                condensed_question = question
+            else:
+                timing["condense_fallback"] = False
+                condensed_question = raw_condensed
         else:
             condensed_question = question
+            timing["condensed_chars"] = 0
+            timing["condensed_question"] = ""
+            timing["condense_fallback"] = ""
         timing["condense_ms"] = round((time.perf_counter() - t0) * 1000, 1)
-        timing["condensed_chars"] = len(condensed_question) if chat_history else 0
-        timing["condensed_question"] = (
-            condensed_question[:300].replace("\n", " ") if chat_history else ""
-        )
 
         # 3b. RETRIEVE -- whichever question came out of the condense step.
         t0 = time.perf_counter()

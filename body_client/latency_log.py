@@ -40,6 +40,7 @@ COLUMNS = [
     "retrieval_plus_generation_ms",  # condense + retrieve + generate; kept for comparability with pre-split data
     "condensed_chars",               # 0 when condense was skipped
     "condensed_question",            # condensed question text, truncated; "" when skipped
+    "condense_fallback",             # True if guard discarded the model's output; "" when skipped
     # derived
     "transport_overhead_ms",         # round_trip - server_total
     "last_speech_to_answer_ms",      # last loud chunk -> response received
@@ -119,6 +120,7 @@ def write_row(question_index, result, path="live", run_id=None):
         "retrieval_plus_generation_ms": timing.get("retrieval_plus_generation_ms", ""),
         "condensed_chars": timing.get("condensed_chars", ""),
         "condensed_question": timing.get("condensed_question", ""),
+        "condense_fallback": timing.get("condense_fallback", ""),
         "transport_overhead_ms": overhead,
         "last_speech_to_answer_ms": _span("last_loud", "resp_received"),
     }
